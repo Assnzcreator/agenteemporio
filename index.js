@@ -21,7 +21,7 @@ const cors = require('cors');
 const axios = require('axios');
 const { createClient } = require('@supabase/supabase-js');
 const { OpenAI } = require('openai');
-const { menu, systemPrompt } = require('./prompt');
+const { getSystemPrompt } = require('./prompt');
 
 const app = express();
 app.use(cors());
@@ -32,6 +32,62 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANO
 
 // Armazena o histórico das conversas em memória (para produção idealmente num Redis ou BD)
 const conversations = {};
+
+let cachedMenu = null;
+let lastMenuFetch = 0;
+
+async function getDynamicMenu() {
+  const now = Date.now();
+  // Cache por 1 minuto para não sobrecarregar o banco
+  if (cachedMenu && now - lastMenuFetch < 60000) {
+    return cachedMenu;
+  }
+
+  const { data: products, error } = await supabase
+    .from('products')
+    .select('*')
+    .eq('available', true)
+    .order('category', { ascending: true })
+    .order('name', { ascending: true });
+
+  if (error || !products) {
+    console.error("Erro ao buscar cardápio:", error);
+    return cachedMenu || "Cardápio indisponível no momento.";
+  }
+
+  const categorias = {};
+  for (const item of products) {
+    const cat = (item.category || "outros").toUpperCase();
+    if (!categorias[cat]) categorias[cat] = [];
+    categorias[cat].push(item);
+  }
+
+  const today = new Date().getDay();
+  const daysOfWeek = ["Domingo", "Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado"];
+
+  let menuTexto = "";
+  for (const [catName, itens] of Object.entries(categorias)) {
+    menuTexto += `## ${catName === 'NOVIDADE' ? '🔥 NOVIDADES 🔥' : catName}\n`;
+    for (const item of itens) {
+      let availabilityInfo = "";
+      if (item.available_days && Array.isArray(item.available_days) && item.available_days.length > 0 && item.available_days.length < 7) {
+         if (!item.available_days.includes(today)) {
+             const daysNames = item.available_days.map(d => daysOfWeek[d]).join(", ");
+             availabilityInfo = ` [ATENÇÃO: NÃO disponível hoje. Apenas em: ${daysNames}]`;
+         } else {
+             const daysNames = item.available_days.map(d => daysOfWeek[d]).join(", ");
+             availabilityInfo = ` [Disponível apenas em: ${daysNames}]`;
+         }
+      }
+      menuTexto += `- ${item.name}: ${item.description ? item.description + " " : ""}R$ ${item.price.toFixed(2)}${availabilityInfo}\n`;
+    }
+    menuTexto += `\n`;
+  }
+
+  cachedMenu = menuTexto;
+  lastMenuFetch = now;
+  return cachedMenu;
+}
 
 async function sendWhatsAppMessage(chatId, text) {
   try {
@@ -106,7 +162,7 @@ const toolEnviarCardapio = {
   type: "function",
   function: {
     name: "enviar_foto_cardapio",
-    description: "Envia a foto do cardápio para o cliente no WhatsApp. Chame esta função se o cliente pedir para ver o cardápio, menu, ou perguntar quais são as opções.",
+    description: "SÓ chame esta função se o cliente explicitamente pedir a foto/imagem do cardápio. NÃO chame se o cliente perguntar sobre novidades, preços ou lanches específicos.",
     parameters: {
       type: "object",
       properties: {}
@@ -151,6 +207,23 @@ app.post('/webhook', async (req, res) => {
     return;
   }
 
+  const now = new Date();
+  const currentHour = now.getUTCHours() - 3; // Fuso de Brasília (UTC-3)
+  const localHour = currentHour < 0 ? currentHour + 24 : currentHour;
+
+  if (localHour < 18 || localHour >= 22) {
+    if (!conversations[chatId] || conversations[chatId].closedAlertSent) {
+      await sendWhatsAppMessage(chatId, "Olá! O *Empório Burguer* agradece seu contato. 🍔\n\nNo momento estamos fechados. Nosso horário de funcionamento é das *18:00 às 22:00*.\n\nRetorne o contato durante esse horário para fazer o seu pedido!");
+      conversations[chatId] = { closedAlertSent: true };
+    }
+    console.log(`⚠️ Fora do horário comercial (${localHour}h). Alerta enviado para ${chatId}.`);
+    return;
+  }
+
+  if (conversations[chatId] && conversations[chatId].closedAlertSent) {
+    delete conversations[chatId];
+  }
+
   let mediaPart = null;
   if (isMedia) {
     const messageId = msgData.messageid || msgData.id;
@@ -184,11 +257,43 @@ app.post('/webhook', async (req, res) => {
 
   const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
+  const dynamicMenuString = await getDynamicMenu();
+  const currentSystemPrompt = getSystemPrompt(dynamicMenuString);
+
   if (!conversations[chatId]) {
     conversations[chatId] = [
-      { role: "system", content: systemPrompt },
+      { role: "system", content: currentSystemPrompt },
       { role: "assistant", content: "Olá! Bem-vindo ao Empório Burguer. Como posso ajudar você hoje? 🍔" }
     ];
+  } else {
+    // Atualiza o prompt de sistema caso o cardápio tenha mudado
+    if (conversations[chatId].length > 0 && conversations[chatId][0].role === "system") {
+      conversations[chatId][0].content = currentSystemPrompt;
+    }
+  }
+  // Se for áudio, processa a transcrição
+  if (mediaPart && mediaPart.mimeType && mediaPart.mimeType.startsWith('audio/')) {
+    try {
+      const path = require('path');
+      const os = require('os');
+      const tempFile = path.join(os.tmpdir(), `audio_${Date.now()}.ogg`);
+      fs.writeFileSync(tempFile, Buffer.from(mediaPart.data, 'base64'));
+      
+      console.log("🎙️ Transcrevendo áudio com Whisper...");
+      const transcription = await openai.audio.transcriptions.create({
+        file: fs.createReadStream(tempFile),
+        model: "whisper-1",
+      });
+      console.log("✅ Áudio transcrito:", transcription.text);
+      userText = `[Áudio transcrito]: ${transcription.text}`;
+      
+      fs.unlinkSync(tempFile);
+      mediaPart = null; // Reseta para não processar como imagem
+    } catch (err) {
+      console.error("❌ Erro ao transcrever áudio:", err.message || err);
+      await sendWhatsAppMessage(chatId, "Desculpe, não consegui entender o áudio. Pode mandar por texto?");
+      return;
+    }
   }
 
   let userContent;
@@ -201,7 +306,7 @@ app.post('/webhook', async (req, res) => {
     }
     userContent.push({ type: "image_url", image_url: { url: `data:${mediaPart.mimeType};base64,${mediaPart.data}` } });
   } else {
-    userContent = userText;
+    userContent = userText || "(Mensagem vazia)";
   }
 
   conversations[chatId].push({ role: "user", content: userContent });
@@ -210,7 +315,7 @@ app.post('/webhook', async (req, res) => {
     let response;
     try {
       response = await openai.chat.completions.create({
-        model: "gpt-4o",
+        model: "gpt-4o-mini",
         messages: conversations[chatId],
         tools: [toolFinalizarPedido, toolEnviarCardapio]
       });
@@ -220,7 +325,7 @@ app.post('/webhook', async (req, res) => {
         await sendWhatsAppMessage(chatId, "⏳ Estou processando sua mensagem, só um instante...");
         await new Promise(resolve => setTimeout(resolve, 15000));
         response = await openai.chat.completions.create({
-          model: "gpt-4o",
+          model: "gpt-4o-mini",
           messages: conversations[chatId],
           tools: [toolFinalizarPedido, toolEnviarCardapio]
         });
